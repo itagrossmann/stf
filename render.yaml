@@ -1,0 +1,43 @@
+# Render Blueprint för 1-klicks molndrift av St Peters Församlings fakturasystem
+services:
+  - type: web
+    name: st-peters-fakturor
+    runtime: docker
+    plan: starter
+    region: frankfurt
+    healthCheckPath: /api/health
+    disk:
+      name: faktura-bilagor
+      mountPath: /var/data/uploads
+      sizeGB: 5
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: ORGANIZATION_NAME
+        value: St Peters Församling
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: GMAIL_INBOX_EMAIL
+        value: stpeterskyrka12@gmail.com
+      - key: GMAIL_PROCESSED_LABEL
+        value: Mail Synkad
+      - key: GMAIL_EXCLUDED_LABEL
+        value: Mail Ej Synkad
+      - key: ACCOUNTING_EMAIL
+        sync: false
+      - key: GMAIL_SYNC_MODE
+        value: auto
+      # Rekommenderas (enklast): fyll i ett 16-teckens Google App-lösenord för stpeterskyrka12@gmail.com
+      - key: GMAIL_APP_PASSWORD
+        sync: false
+      - key: UPLOAD_DIR
+        value: /var/data/uploads
+      - key: DATABASE_URL
+        fromDatabase:
+          name: st-peters-fakturor-db
+          property: connectionString
+
+databases:
+  - name: st-peters-fakturor-db
+    plan: basic-256mb
+    region: frankfurt

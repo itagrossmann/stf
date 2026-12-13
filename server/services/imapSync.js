@@ -1,0 +1,325 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { ImapFlow } from 'imapflow';
+import { simpleParser } from 'mailparser';
+import nodemailer from 'nodemailer';
+import { config } from '../config.js';
+import { computeFileHash } from './fileHash.js';
+import { extractInvoiceMetadata, extractPdfText } from './invoiceParser.js';
+
+function sanitizeFilename(name) {
+  return String(name || 'bilaga').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120);
+}
+
+function pickBestAttachment(attachments = []) {
+  if (!attachments.length) return null;
+  const pdf = attachments.find(
+    (a) =>
+      (a.contentType || '').toLowerCase().includes('pdf') ||
+      (a.filename || '').toLowerCase().endsWith('.pdf')
+  );
+  if (pdf) return pdf;
+  const img = attachments.find(
+    (a) =>
+      (a.contentType || '').toLowerCase().startsWith('image/') ||
+      /\.(png|jpe?g|webp)$/i.test(a.filename || '')
+  );
+  return img || attachments[0];
+}
+
+function createImapClient() {
+  return new ImapFlow({
+    host: 'imap.gmail.com',
+    port: 993,
+    secure: true,
+    auth: {
+      user: config.gmailInboxEmail,
+      pass: config.gmailAppPassword,
+    },
+    logger: false,
+  });
+}
+
+async function ensureMailbox(client, labelName) {
+  if (!labelName) return;
+  try {
+    await client.mailboxCreate(labelName);
+  } catch {
+    // Already exists – ignore
+  }
+}
+
+/**
+ * Syncs unhandled emails from Gmail INBOX via IMAP using a Google App Password.
+ * Enforces the exact same rules as Gmail API / CLI:
+ * - Only processes unhandled emails (in INBOX with NO user labels)
+ * - Valid new invoices -> imported + moved to "Mail Synkad"
+ * - Non-invoice emails & duplicates -> NOT imported + moved to "Mail Ej Synkad"
+ */
+export async function syncViaImap(store, { includeAllInbox = false, max = 30, forceMessageIds = [] } = {}) {
+  await fs.mkdir(config.uploadDir, { recursive: true });
+  const forceIds = Array.isArray(forceMessageIds) ? forceMessageIds.filter(Boolean) : [];
+  const forceSet = new Set(forceIds);
+
+  const targetLabelName = config.gmailProcessedLabel;
+  const excludedLabelName = config.gmailExcludedLabel;
+
+  const client = createImapClient();
+  await client.connect();
+
+  const imported = [];
+  const duplicates = [];
+  let checkedCount = 0;
+  let movedCount = 0;
+  let movedExcludedCount = 0;
+  let skippedExisting = 0;
+  let skippedExcluded = 0;
+  let skippedNonInvoice = 0;
+
+  try {
+    await ensureMailbox(client, targetLabelName);
+    await ensureMailbox(client, excludedLabelName);
+
+    const sourceMailbox = forceIds.length > 0 ? excludedLabelName : 'INBOX';
+    const lock = await client.getMailboxLock(sourceMailbox);
+
+    try {
+      const uids = await client.search({ all: true }, { uid: true });
+      const recentUids = forceIds.length > 0 ? uids : uids.slice(-max).reverse();
+
+      const movesToSynced = [];
+      const movesToExcluded = [];
+
+      for (const uid of recentUids) {
+        const msg = await client.fetchOne(
+          uid,
+          { uid: true, source: true, labels: true, emailId: true, internalDate: true },
+          { uid: true }
+        );
+        if (!msg || !msg.source) continue;
+
+        const msgId = msg.emailId ? `gm-${msg.emailId}` : `imap-uid-${uid}`;
+
+        if (forceIds.length > 0 && !forceSet.has(msgId)) {
+          continue;
+        }
+
+        checkedCount++;
+
+        // Skip any message that already has a user Gmail label (unless force-imported)
+        const labelList = Array.from(msg.labels || []);
+        const hasUserLabel = labelList.some((lbl) => !String(lbl).startsWith('\\'));
+        if (!forceSet.has(msgId) && hasUserLabel) {
+          skippedExcluded++;
+          continue;
+        }
+
+        const existing = await store.findInvoiceByGmailId(msgId);
+        if (existing) {
+          skippedExisting++;
+          if (sourceMailbox === 'INBOX') movesToSynced.push(uid);
+          continue;
+        }
+
+        const parsed = await simpleParser(msg.source);
+        const from = parsed.from?.text || '';
+        const subject = parsed.subject || '(Inget ämne)';
+        const receivedAt = (msg.internalDate || parsed.date || new Date()).toISOString();
+        const plainText = parsed.text || '';
+
+        const bestAtt = pickBestAttachment(parsed.attachments || []);
+        const attName = bestAtt?.filename || '';
+        const attMime = (bestAtt?.contentType || 'application/octet-stream').toLowerCase();
+        const hasInvoiceAttachment = Boolean(
+          bestAtt &&
+            (attMime.includes('pdf') ||
+              attMime.startsWith('image/') ||
+              /\.(pdf|png|jpe?g|webp)$/i.test(attName))
+        );
+        const hasInvoiceKeyword = /faktura|invoice|betalning|avi\b|kvitto|p[åa]minnelse/i.test(
+          `${subject}\n${plainText}`
+        );
+        const isGoogleSystem = /accounts\.google\.com|no-reply@google\.com/i.test(from);
+
+        if (
+          !includeAllInbox &&
+          !forceSet.has(msgId) &&
+          (isGoogleSystem || (!hasInvoiceAttachment && !hasInvoiceKeyword))
+        ) {
+          skippedNonInvoice++;
+          movesToExcluded.push(uid);
+          continue;
+        }
+
+        let savedRelPath = null;
+        let savedFullPath = null;
+        let savedFilename = null;
+        let savedMime = null;
+        let fileHash = null;
+        let pdfText = '';
+
+        if (bestAtt && bestAtt.content) {
+          const safeName = `${msgId.replace(/[^a-zA-Z0-9]/g, '').slice(0, 12)}-${sanitizeFilename(attName || 'faktura.pdf')}`;
+          const fullPath = path.join(config.uploadDir, safeName);
+          await fs.writeFile(fullPath, bestAtt.content);
+
+          savedRelPath = safeName;
+          savedFullPath = fullPath;
+          savedFilename = attName || 'faktura.pdf';
+          savedMime = attMime;
+          fileHash = await computeFileHash(fullPath);
+
+          if (savedMime.includes('pdf') || savedFilename.toLowerCase().endsWith('.pdf')) {
+            pdfText = await extractPdfText(fullPath);
+          }
+        }
+
+        const meta = extractInvoiceMetadata({
+          text: `${pdfText}\n${plainText}`,
+          subject,
+          from,
+          filename: savedFilename || '',
+        });
+
+        const dup = await store.findPotentialDuplicate({
+          file_hash: fileHash,
+          ocr_number: meta.ocr_number,
+          invoice_number: meta.invoice_number,
+          payment_account: meta.payment_account,
+          supplier_name: meta.supplier_name,
+          attachment_filename: savedFilename,
+          amount: meta.amount,
+        });
+
+        if (dup && !forceSet.has(msgId)) {
+          if (savedFullPath) {
+            await fs.unlink(savedFullPath).catch(() => {});
+          }
+          movesToExcluded.push(uid);
+          duplicates.push({
+            gmailMessageId: msgId,
+            subject,
+            sender: from,
+            receivedAt,
+            attachmentFilename: savedFilename,
+            reason: dup.reason,
+            existingId: dup.match.id,
+            existingSubject: dup.match.email_subject || dup.match.description || dup.match.supplier_name,
+            existingSupplier: dup.match.supplier_name,
+            existingStatus: dup.match.status,
+            existingCreatedAt: dup.match.email_received_at || dup.match.created_at,
+          });
+          continue;
+        }
+
+        const created = await store.createInvoice(
+          {
+            gmail_message_id: msgId,
+            source: 'gmail',
+            sender_email: from,
+            email_subject: subject,
+            email_received_at: receivedAt,
+            email_snippet: plainText.replace(/\s+/g, ' ').trim().slice(0, 260),
+            supplier_name: meta.supplier_name,
+            invoice_number: meta.invoice_number,
+            invoice_date: meta.invoice_date || receivedAt.slice(0, 10),
+            due_date: meta.due_date,
+            amount: meta.amount,
+            vat_amount: meta.vat_amount,
+            currency: meta.currency,
+            ocr_number: meta.ocr_number,
+            payment_account: meta.payment_account,
+            description: subject,
+            attachment_filename: savedFilename,
+            attachment_path: savedRelPath,
+            attachment_mime: savedMime,
+            file_hash: fileHash,
+            duplicate_of_id: dup ? dup.match.id : null,
+            duplicate_reason: dup ? dup.reason : null,
+            status: 'inkommen',
+            is_demo: 0,
+          },
+          {
+            id: 'system',
+            name: `Gmail-synk (${config.gmailInboxEmail})`,
+            role: 'system',
+          },
+          dup
+            ? `Importerad trots dubblettvarning: ${dup.reason}`
+            : savedFilename
+            ? `Importerad från ${config.gmailInboxEmail} med bilaga "${savedFilename}".`
+            : `Importerad från ${config.gmailInboxEmail} (utan bilaga).`
+        );
+
+        movesToSynced.push(uid);
+        imported.push(created);
+      }
+
+      // Move processed messages cleanly out of source mailbox to target Gmail labels
+      if (movesToSynced.length > 0 && targetLabelName) {
+        await client.messageMove(movesToSynced, targetLabelName, { uid: true });
+        movedCount += movesToSynced.length;
+      }
+      if (movesToExcluded.length > 0 && excludedLabelName && sourceMailbox === 'INBOX') {
+        await client.messageMove(movesToExcluded, excludedLabelName, { uid: true });
+        movedExcludedCount += movesToExcluded.length;
+      }
+    } finally {
+      lock.release();
+    }
+  } finally {
+    await client.logout().catch(() => {});
+  }
+
+  const syncedAt = new Date().toISOString();
+  const summary = {
+    mode: 'imap-smtp',
+    inboxEmail: config.gmailInboxEmail,
+    processedLabel: targetLabelName,
+    excludedLabel: excludedLabelName,
+    checkedCount,
+    importedCount: imported.length,
+    movedCount,
+    movedExcludedCount,
+    duplicateCount: duplicates.length,
+    skippedExisting,
+    skippedExcluded,
+    skippedNonInvoice,
+    syncedAt,
+  };
+
+  await store.setSetting('last_gmail_sync_at', syncedAt);
+  await store.setSetting('last_gmail_sync_summary', JSON.stringify(summary));
+
+  return { ...summary, imported, duplicates };
+}
+
+/**
+ * Sends a payment batch email with HTML summary + combined PDF attachment via Gmail SMTP
+ * using a Google App Password (no OAuth setup or 7-day token expiry).
+ */
+export async function sendViaSmtp({ to, subject, htmlBody, pdfBytes, pdfFilename }) {
+  const transporter = nodemailer.createTransport({
+    host: 'smtp.gmail.com',
+    port: 465,
+    secure: true,
+    auth: {
+      user: config.gmailInboxEmail,
+      pass: config.gmailAppPassword,
+    },
+  });
+
+  return transporter.sendMail({
+    from: `"${config.organizationName}" <${config.gmailInboxEmail}>`,
+    to,
+    subject,
+    html: htmlBody,
+    attachments: [
+      {
+        filename: pdfFilename,
+        content: Buffer.from(pdfBytes),
+        contentType: 'application/pdf',
+      },
+    ],
+  });
+}
