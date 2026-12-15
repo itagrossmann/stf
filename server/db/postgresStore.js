@@ -31,6 +31,29 @@ export class PostgresStore {
     await this.pool.query('ALTER TABLE invoices ADD COLUMN IF NOT EXISTS duplicate_of_id TEXT');
     await this.pool.query('ALTER TABLE invoices ADD COLUMN IF NOT EXISTS duplicate_reason TEXT');
 
+    // Backfill legacy single attachment into invoice_attachments table
+    const legacyRows = await this.pool.query(
+      `SELECT i.id, i.attachment_filename, i.attachment_path, i.attachment_mime, i.file_hash, i.created_at
+       FROM invoices i
+       WHERE i.attachment_path IS NOT NULL
+         AND NOT EXISTS (SELECT 1 FROM invoice_attachments a WHERE a.invoice_id = i.id)`
+    );
+    for (const row of legacyRows.rows) {
+      await this.pool.query(
+        `INSERT INTO invoice_attachments (id, invoice_id, filename, storage_path, mime_type, file_hash, sort_order, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, 0, $7)`,
+        [
+          `att-${crypto.randomBytes(6).toString('hex')}`,
+          row.id,
+          row.attachment_filename || path.basename(row.attachment_path),
+          row.attachment_path,
+          row.attachment_mime || 'application/octet-stream',
+          row.file_hash || null,
+          row.created_at || new Date().toISOString(),
+        ]
+      );
+    }
+
     const { rows } = await this.pool.query('SELECT COUNT(*)::int AS cnt FROM users');
     if (rows[0].cnt === 0) {
       for (const u of DEFAULT_USERS) {
@@ -123,7 +146,9 @@ export class PostgresStore {
 
     const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
     const { rows } = await this.pool.query(
-      `SELECT * FROM invoices ${where}
+      `SELECT invoices.*,
+              (SELECT COUNT(*)::int FROM invoice_attachments WHERE invoice_id = invoices.id) AS attachment_count
+       FROM invoices ${where}
        ORDER BY
          CASE status
            WHEN 'inkommen' THEN 1
@@ -144,6 +169,10 @@ export class PostgresStore {
     if (!rows[0]) return null;
     const inv = rows[0];
     const logs = await this.pool.query('SELECT * FROM audit_logs WHERE invoice_id = $1 ORDER BY created_at DESC', [id]);
+    const attRes = await this.pool.query(
+      'SELECT * FROM invoice_attachments WHERE invoice_id = $1 ORDER BY sort_order ASC, created_at ASC',
+      [id]
+    );
     let batch_invoices = [];
     if (inv.payment_voucher && String(inv.payment_voucher).startsWith('betalningsunderlag-')) {
       const batchRes = await this.pool.query(
@@ -155,7 +184,13 @@ export class PostgresStore {
       );
       batch_invoices = batchRes.rows;
     }
-    return { ...inv, audit_logs: logs.rows, batch_invoices };
+    return {
+      ...inv,
+      attachments: attRes.rows,
+      attachment_count: attRes.rows.length,
+      audit_logs: logs.rows,
+      batch_invoices,
+    };
   }
 
   async findInvoiceByGmailId(gmailMessageId) {
@@ -166,6 +201,7 @@ export class PostgresStore {
 
   async findPotentialDuplicate({
     file_hash,
+    file_hashes,
     ocr_number,
     invoice_number,
     payment_account,
@@ -173,12 +209,26 @@ export class PostgresStore {
     attachment_filename,
     amount,
   } = {}) {
-    if (file_hash) {
+    const allHashes = Array.from(
+      new Set([file_hash, ...(Array.isArray(file_hashes) ? file_hashes : [])].filter(Boolean))
+    );
+    for (const h of allHashes) {
       const { rows } = await this.pool.query(
         "SELECT * FROM invoices WHERE file_hash = $1 AND status != 'avfardad' ORDER BY created_at DESC LIMIT 1",
-        [file_hash]
+        [h]
       );
       if (rows[0]) return { match: rows[0], reason: 'Identisk fakturafil (PDF/bild) är redan inläst.' };
+
+      const attMatch = await this.pool.query(
+        `SELECT i.*
+         FROM invoice_attachments a
+         JOIN invoices i ON i.id = a.invoice_id
+         WHERE a.file_hash = $1 AND i.status != 'avfardad'
+         ORDER BY i.created_at DESC
+         LIMIT 1`,
+        [h]
+      );
+      if (attMatch.rows[0]) return { match: attMatch.rows[0], reason: 'Identisk fakturafil (PDF/bild) är redan inläst.' };
     }
 
     const cleanOcr = String(ocr_number || '').replace(/\s+/g, '');
@@ -251,6 +301,20 @@ export class PostgresStore {
   async createInvoice(data, actor, logNote = '') {
     const id = data.id || `inv-${crypto.randomBytes(6).toString('hex')}`;
     const now = new Date().toISOString();
+    const attachmentsInput = Array.isArray(data.attachments) && data.attachments.length > 0
+      ? data.attachments
+      : data.attachment_path
+      ? [
+          {
+            filename: data.attachment_filename || path.basename(data.attachment_path),
+            storage_path: data.attachment_path,
+            mime_type: data.attachment_mime || 'application/octet-stream',
+            file_hash: data.file_hash || null,
+          },
+        ]
+      : [];
+    const primary = attachmentsInput[0] || null;
+
     await this.pool.query(
       `INSERT INTO invoices (
         id, gmail_message_id, source, sender_email, email_subject, email_received_at, email_snippet,
@@ -286,10 +350,10 @@ export class PostgresStore {
         data.payment_account || '',
         data.account_code || '',
         data.description || '',
-        data.attachment_filename || null,
-        data.attachment_path || null,
-        data.attachment_mime || null,
-        data.file_hash || null,
+        primary ? primary.filename : null,
+        primary ? primary.storage_path : null,
+        primary ? primary.mime_type : null,
+        primary ? primary.file_hash : data.file_hash || null,
         data.duplicate_of_id || null,
         data.duplicate_reason || null,
         data.status || 'inkommen',
@@ -298,6 +362,25 @@ export class PostgresStore {
         now,
       ]
     );
+
+    for (let idx = 0; idx < attachmentsInput.length; idx++) {
+      const att = attachmentsInput[idx];
+      await this.pool.query(
+        `INSERT INTO invoice_attachments (id, invoice_id, filename, storage_path, mime_type, file_hash, sort_order, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+        [
+          `att-${crypto.randomBytes(6).toString('hex')}`,
+          id,
+          att.filename || 'bilaga',
+          att.storage_path,
+          att.mime_type || 'application/octet-stream',
+          att.file_hash || null,
+          idx,
+          now,
+        ]
+      );
+    }
+
     await this._addLog(
       id,
       data.source === 'gmail' ? 'imported' : 'uploaded',
@@ -305,6 +388,112 @@ export class PostgresStore {
       logNote || (data.source === 'gmail' ? 'Importerad från Gmail.' : 'Registrerad manuellt i systemet.')
     );
     return this.getInvoiceById(id);
+  }
+
+  async _syncPrimaryAttachment(invoiceId) {
+    const { rows } = await this.pool.query(
+      'SELECT * FROM invoice_attachments WHERE invoice_id = $1 ORDER BY sort_order ASC, created_at ASC LIMIT 1',
+      [invoiceId]
+    );
+    const first = rows[0] || null;
+    const now = new Date().toISOString();
+    await this.pool.query(
+      `UPDATE invoices
+       SET attachment_filename = $1, attachment_path = $2, attachment_mime = $3, file_hash = $4, updated_at = $5
+       WHERE id = $6`,
+      [
+        first ? first.filename : null,
+        first ? first.storage_path : null,
+        first ? first.mime_type : null,
+        first ? first.file_hash : null,
+        now,
+        invoiceId,
+      ]
+    );
+  }
+
+  async getAttachmentById(invoiceId, attachmentId) {
+    const { rows } = await this.pool.query(
+      'SELECT * FROM invoice_attachments WHERE invoice_id = $1 AND id = $2',
+      [invoiceId, attachmentId]
+    );
+    return rows[0] || null;
+  }
+
+  async addAttachments(invoiceId, items, actor) {
+    const existing = await this.getInvoiceById(invoiceId);
+    if (!existing) return null;
+    const now = new Date().toISOString();
+    const startOrder = (existing.attachments || []).length;
+    for (let i = 0; i < items.length; i++) {
+      const att = items[i];
+      await this.pool.query(
+        `INSERT INTO invoice_attachments (id, invoice_id, filename, storage_path, mime_type, file_hash, sort_order, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+        [
+          `att-${crypto.randomBytes(6).toString('hex')}`,
+          invoiceId,
+          att.filename || 'bilaga',
+          att.storage_path,
+          att.mime_type || 'application/octet-stream',
+          att.file_hash || null,
+          startOrder + i,
+          now,
+        ]
+      );
+    }
+    await this._syncPrimaryAttachment(invoiceId);
+    const names = items.map((a) => `"${a.filename}"`).join(', ');
+    await this._addLog(invoiceId, 'attachment_added', actor, `Lade till bilaga: ${names}.`);
+    return this.getInvoiceById(invoiceId);
+  }
+
+  async reorderAttachments(invoiceId, orderedIds, actor) {
+    const existing = await this.getInvoiceById(invoiceId);
+    if (!existing) return null;
+    const current = existing.attachments || [];
+    const currentMap = new Map(current.map((a) => [a.id, a]));
+    const finalOrder = [];
+    for (const id of orderedIds) {
+      if (currentMap.has(id) && !finalOrder.includes(id)) {
+        finalOrder.push(id);
+      }
+    }
+    for (const a of current) {
+      if (!finalOrder.includes(a.id)) finalOrder.push(a.id);
+    }
+    for (let i = 0; i < finalOrder.length; i++) {
+      await this.pool.query(
+        'UPDATE invoice_attachments SET sort_order = $1 WHERE id = $2 AND invoice_id = $3',
+        [i, finalOrder[i], invoiceId]
+      );
+    }
+    await this._syncPrimaryAttachment(invoiceId);
+    await this._addLog(invoiceId, 'attachments_reordered', actor, 'Ändrade ordning på bilagorna.');
+    return this.getInvoiceById(invoiceId);
+  }
+
+  async deleteAttachment(invoiceId, attachmentId, actor) {
+    const att = await this.getAttachmentById(invoiceId, attachmentId);
+    if (!att) return null;
+    await this.pool.query('DELETE FROM invoice_attachments WHERE id = $1 AND invoice_id = $2', [
+      attachmentId,
+      invoiceId,
+    ]);
+    const remaining = await this.pool.query(
+      'SELECT id FROM invoice_attachments WHERE invoice_id = $1 ORDER BY sort_order ASC, created_at ASC',
+      [invoiceId]
+    );
+    for (let i = 0; i < remaining.rows.length; i++) {
+      await this.pool.query('UPDATE invoice_attachments SET sort_order = $1 WHERE id = $2', [
+        i,
+        remaining.rows[i].id,
+      ]);
+    }
+    await this._syncPrimaryAttachment(invoiceId);
+    await this._addLog(invoiceId, 'attachment_deleted', actor, `Tog bort bilagan "${att.filename}".`);
+    const invoice = await this.getInvoiceById(invoiceId);
+    return { invoice, deletedAttachment: att };
   }
 
   async updateInvoice(id, patch, actor) {

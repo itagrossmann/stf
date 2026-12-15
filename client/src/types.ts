@@ -34,6 +34,17 @@ export interface BatchInvoiceItem {
   approval_comment: string | null;
 }
 
+export interface InvoiceAttachment {
+  id: string;
+  invoice_id: string;
+  filename: string;
+  storage_path: string;
+  mime_type: string;
+  file_hash?: string | null;
+  sort_order: number;
+  created_at: string;
+}
+
 export interface Invoice {
   id: string;
   gmail_message_id: string | null;
@@ -56,6 +67,8 @@ export interface Invoice {
   attachment_filename: string | null;
   attachment_path: string | null;
   attachment_mime: string | null;
+  attachment_count?: number;
+  attachments?: InvoiceAttachment[];
   file_hash?: string | null;
   duplicate_of_id?: string | null;
   duplicate_reason?: string | null;

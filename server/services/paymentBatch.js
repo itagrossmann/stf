@@ -115,12 +115,26 @@ export async function buildCombinedPaymentPdf(invoices, { recipientEmail, actor,
     const startOffset = attachmentsDoc.getPageCount();
     let attachedCount = 0;
 
-    if (inv.attachment_path) {
-      const fullPath = path.join(config.uploadDir, path.basename(inv.attachment_path));
+    const attList =
+      Array.isArray(inv.attachments) && inv.attachments.length > 0
+        ? inv.attachments
+        : inv.attachment_path
+        ? [
+            {
+              storage_path: inv.attachment_path,
+              filename: inv.attachment_filename || inv.attachment_path,
+              mime_type: inv.attachment_mime || '',
+            },
+          ]
+        : [];
+
+    for (const att of attList) {
+      if (!att?.storage_path) continue;
+      const fullPath = path.join(config.uploadDir, path.basename(att.storage_path));
       try {
         const bytes = await fs.readFile(fullPath);
-        const mime = (inv.attachment_mime || '').toLowerCase();
-        const lowerName = (inv.attachment_filename || inv.attachment_path || '').toLowerCase();
+        const mime = (att.mime_type || '').toLowerCase();
+        const lowerName = (att.filename || att.storage_path || '').toLowerCase();
 
         if (mime.includes('pdf') || lowerName.endsWith('.pdf')) {
           const srcPdf = await PDFDocument.load(bytes, { ignoreEncryption: true });
@@ -129,10 +143,17 @@ export async function buildCombinedPaymentPdf(invoices, { recipientEmail, actor,
             attachmentsDoc.addPage(page);
             attachedCount++;
           }
-        } else if (mime.includes('png') || lowerName.endsWith('.png') || mime.includes('jpeg') || mime.includes('jpg') || /\.jpe?g$/.test(lowerName)) {
-          const img = mime.includes('png') || lowerName.endsWith('.png')
-            ? await attachmentsDoc.embedPng(bytes)
-            : await attachmentsDoc.embedJpg(bytes);
+        } else if (
+          mime.includes('png') ||
+          lowerName.endsWith('.png') ||
+          mime.includes('jpeg') ||
+          mime.includes('jpg') ||
+          /\.jpe?g$/.test(lowerName)
+        ) {
+          const img =
+            mime.includes('png') || lowerName.endsWith('.png')
+              ? await attachmentsDoc.embedPng(bytes)
+              : await attachmentsDoc.embedJpg(bytes);
           const page = attachmentsDoc.addPage([A4_WIDTH, A4_HEIGHT]);
           const margin = 36;
           const maxW = A4_WIDTH - margin * 2;
@@ -146,10 +167,10 @@ export async function buildCombinedPaymentPdf(invoices, { recipientEmail, actor,
             width: w,
             height: h,
           });
-          attachedCount = 1;
+          attachedCount++;
         }
       } catch (err) {
-        console.warn(`[paymentBatch] Kunde inte bifoga fil för ${inv.id}:`, err.message);
+        console.warn(`[paymentBatch] Kunde inte bifoga fil "${att.filename}" för ${inv.id}:`, err.message);
       }
     }
 

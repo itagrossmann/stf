@@ -1,4 +1,4 @@
-import { AlertTriangle, FileText, Upload, X } from 'lucide-react';
+import { AlertTriangle, ArrowDown, ArrowUp, FileText, Trash2, Upload, X } from 'lucide-react';
 import { useState, type FormEvent } from 'react';
 import {
   api,
@@ -16,7 +16,7 @@ interface Props {
 }
 
 export function UploadModal({ onCreated, onJumpToExisting, onClose }: Props) {
-  const [file, setFile] = useState<File | null>(null);
+  const [files, setFiles] = useState<File[]>([]);
   const [supplierName, setSupplierName] = useState('');
   const [invoiceNumber, setInvoiceNumber] = useState('');
   const [amount, setAmount] = useState('');
@@ -29,9 +29,23 @@ export function UploadModal({ onCreated, onJumpToExisting, onClose }: Props) {
   const [error, setError] = useState('');
   const [duplicateInfo, setDuplicateInfo] = useState<DuplicateInvoiceError | null>(null);
 
+  function moveFile(idx: number, delta: -1 | 1) {
+    const target = idx + delta;
+    if (target < 0 || target >= files.length) return;
+    const next = [...files];
+    const [moved] = next.splice(idx, 1);
+    next.splice(target, 0, moved);
+    setFiles(next);
+  }
+
+  function removeFile(idx: number) {
+    setFiles((prev) => prev.filter((_, i) => i !== idx));
+    setDuplicateInfo(null);
+  }
+
   async function submitInvoice(force: boolean) {
-    if (!file && !supplierName.trim()) {
-      setError('Bifoga en PDF/bild eller ange minst leverantörens namn.');
+    if (files.length === 0 && !supplierName.trim()) {
+      setError('Bifoga minst en PDF/bild eller ange leverantörens namn.');
       return;
     }
     setSaving(true);
@@ -39,7 +53,9 @@ export function UploadModal({ onCreated, onJumpToExisting, onClose }: Props) {
     if (force) setDuplicateInfo(null);
     try {
       const fd = new FormData();
-      if (file) fd.append('file', file);
+      for (const f of files) {
+        fd.append('files', f);
+      }
       if (supplierName.trim()) fd.append('supplier_name', supplierName.trim());
       if (invoiceNumber.trim()) fd.append('invoice_number', invoiceNumber.trim());
       if (amount.trim()) fd.append('amount', amount.trim());
@@ -85,33 +101,82 @@ export function UploadModal({ onCreated, onJumpToExisting, onClose }: Props) {
         </div>
 
         <form onSubmit={handleSubmit} className="modal-body">
-          <label className={`dropzone ${file ? 'has-file' : ''}`}>
-            <input
-              type="file"
-              accept=".pdf,image/*"
-              onChange={(e) => {
-                setFile(e.target.files?.[0] || null);
-                setDuplicateInfo(null);
-              }}
-            />
-            {file ? (
-              <div className="dropzone-picked">
-                <FileText size={22} />
+          <div>
+            <label className={`dropzone ${files.length > 0 ? 'has-file' : ''}`}>
+              <input
+                type="file"
+                accept=".pdf,image/*"
+                multiple
+                onChange={(e) => {
+                  const picked = Array.from(e.target.files || []);
+                  e.target.value = '';
+                  if (picked.length > 0) {
+                    setFiles((prev) => [...prev, ...picked]);
+                    setDuplicateInfo(null);
+                  }
+                }}
+              />
+              <div className={files.length > 0 ? 'dropzone-picked' : 'dropzone-empty'}>
+                {files.length > 0 ? <FileText size={22} /> : <Upload size={22} />}
                 <div>
-                  <strong>{file.name}</strong>
-                  <span>{(file.size / 1024).toFixed(0)} KB · Klicka för att byta fil</span>
+                  <strong>
+                    {files.length > 0
+                      ? `${files.length} fil(er) valda – klicka för att lägga till fler`
+                      : 'Välj en eller flera PDF-fakturor / bilder'}
+                  </strong>
+                  <span>PDF-text tolkas automatiskt från samtliga bifogade PDF:er</span>
                 </div>
               </div>
-            ) : (
-              <div className="dropzone-empty">
-                <Upload size={22} />
-                <div>
-                  <strong>Välj PDF-faktura eller bild</strong>
-                  <span>Valfritt – PDF-text tolkas automatiskt vid uppladdning</span>
-                </div>
+            </label>
+
+            {files.length > 0 && (
+              <div className="upload-files-list">
+                {files.map((f, idx) => (
+                  <div key={`${f.name}-${idx}`} className="upload-file-row">
+                    <div className="upload-file-info">
+                      <span className="attachment-order-num">{idx + 1}</span>
+                      <span className="upload-file-name" title={f.name}>
+                        {f.name}
+                      </span>
+                      <span className="muted small-text">({(f.size / 1024).toFixed(0)} KB)</span>
+                    </div>
+                    <div className="attachment-chip-actions">
+                      {files.length > 1 && (
+                        <>
+                          <button
+                            type="button"
+                            className="att-icon-btn"
+                            disabled={idx === 0}
+                            onClick={() => moveFile(idx, -1)}
+                            title="Flytta upp"
+                          >
+                            <ArrowUp size={13} />
+                          </button>
+                          <button
+                            type="button"
+                            className="att-icon-btn"
+                            disabled={idx === files.length - 1}
+                            onClick={() => moveFile(idx, 1)}
+                            title="Flytta ner"
+                          >
+                            <ArrowDown size={13} />
+                          </button>
+                        </>
+                      )}
+                      <button
+                        type="button"
+                        className="att-icon-btn danger"
+                        onClick={() => removeFile(idx)}
+                        title="Ta bort fil"
+                      >
+                        <Trash2 size={13} />
+                      </button>
+                    </div>
+                  </div>
+                ))}
               </div>
             )}
-          </label>
+          </div>
 
           <div className="form-grid">
             <label>

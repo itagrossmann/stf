@@ -99,6 +99,20 @@ export const api = {
   uploadInvoice: (formData: FormData) =>
     request<Invoice>('/api/invoices/upload', { method: 'POST', body: formData }),
 
+  addAttachments: (invoiceId: string, formData: FormData) =>
+    request<Invoice>(`/api/invoices/${invoiceId}/attachments`, { method: 'POST', body: formData }),
+
+  reorderAttachments: (invoiceId: string, attachment_ids: string[]) =>
+    request<Invoice>(`/api/invoices/${invoiceId}/attachments/reorder`, {
+      method: 'PUT',
+      body: JSON.stringify({ attachment_ids }),
+    }),
+
+  deleteAttachment: (invoiceId: string, attachmentId: string) =>
+    request<Invoice>(`/api/invoices/${invoiceId}/attachments/${attachmentId}`, {
+      method: 'DELETE',
+    }),
+
   approveInvoice: (id: string, payload: { comment?: string; account_code?: string }) =>
     request<Invoice>(`/api/invoices/${id}/approve`, { method: 'POST', body: JSON.stringify(payload) }),
 

@@ -662,9 +662,14 @@ export function App() {
                         <div className="row-subject">
                           {inv.email_subject || inv.description || 'Leverantörsfaktura'}
                         </div>
-                        {inv.status === 'avfardad' && (
+                        {(inv.status === 'avfardad' || (inv.attachment_count ?? 0) > 1) && (
                           <div className="row-bottom">
-                            <span className="status-pill sm tone-rose">Avfärdad</span>
+                            {inv.status === 'avfardad' && (
+                              <span className="status-pill sm tone-rose">Avfärdad</span>
+                            )}
+                            {(inv.attachment_count ?? 0) > 1 && (
+                              <span className="mini-tag">{inv.attachment_count} bilagor</span>
+                            )}
                           </div>
                         )}
                       </button>

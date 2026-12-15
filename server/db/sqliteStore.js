@@ -83,6 +83,20 @@ export class SqliteStore {
         FOREIGN KEY (invoice_id) REFERENCES invoices(id) ON DELETE CASCADE
       );
 
+      CREATE TABLE IF NOT EXISTS invoice_attachments (
+        id TEXT PRIMARY KEY,
+        invoice_id TEXT NOT NULL,
+        filename TEXT NOT NULL,
+        storage_path TEXT NOT NULL,
+        mime_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+        file_hash TEXT,
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (invoice_id) REFERENCES invoices(id) ON DELETE CASCADE
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_invoice_attachments_invoice ON invoice_attachments(invoice_id, sort_order);
+
       CREATE TABLE IF NOT EXISTS app_settings (
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
@@ -117,6 +131,31 @@ export class SqliteStore {
       if (hash) {
         this.db.prepare('UPDATE invoices SET file_hash = ? WHERE id = ?').run(hash, row.id);
       }
+    }
+
+    // Backfill legacy single attachment into invoice_attachments table
+    const legacyAtts = this.db
+      .prepare(
+        `SELECT i.id, i.attachment_filename, i.attachment_path, i.attachment_mime, i.file_hash, i.created_at
+         FROM invoices i
+         WHERE i.attachment_path IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM invoice_attachments a WHERE a.invoice_id = i.id)`
+      )
+      .all();
+    const insertLegacyAtt = this.db.prepare(
+      `INSERT INTO invoice_attachments (id, invoice_id, filename, storage_path, mime_type, file_hash, sort_order, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, 0, ?)`
+    );
+    for (const row of legacyAtts) {
+      insertLegacyAtt.run(
+        `att-${crypto.randomBytes(6).toString('hex')}`,
+        row.id,
+        row.attachment_filename || path.basename(row.attachment_path),
+        row.attachment_path,
+        row.attachment_mime || 'application/octet-stream',
+        row.file_hash || null,
+        row.created_at || new Date().toISOString()
+      );
     }
 
     const userCount = this.db.prepare('SELECT COUNT(*) AS cnt FROM users').get().cnt;
@@ -213,7 +252,9 @@ export class SqliteStore {
     const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
     return this.db
       .prepare(
-        `SELECT * FROM invoices ${where}
+        `SELECT invoices.*,
+                (SELECT COUNT(*) FROM invoice_attachments WHERE invoice_id = invoices.id) AS attachment_count
+         FROM invoices ${where}
          ORDER BY
            CASE status
              WHEN 'inkommen' THEN 1
@@ -234,6 +275,9 @@ export class SqliteStore {
     const logs = this.db
       .prepare('SELECT * FROM audit_logs WHERE invoice_id = ? ORDER BY created_at DESC')
       .all(id);
+    const attachments = this.db
+      .prepare('SELECT * FROM invoice_attachments WHERE invoice_id = ? ORDER BY sort_order ASC, created_at ASC')
+      .all(id);
     let batch_invoices = [];
     if (inv.payment_voucher && String(inv.payment_voucher).startsWith('betalningsunderlag-')) {
       batch_invoices = this.db
@@ -245,7 +289,13 @@ export class SqliteStore {
         )
         .all(inv.payment_voucher);
     }
-    return { ...inv, audit_logs: logs, batch_invoices };
+    return {
+      ...inv,
+      attachments,
+      attachment_count: attachments.length,
+      audit_logs: logs,
+      batch_invoices,
+    };
   }
 
   async findInvoiceByGmailId(gmailMessageId) {
@@ -255,6 +305,7 @@ export class SqliteStore {
 
   async findPotentialDuplicate({
     file_hash,
+    file_hashes,
     ocr_number,
     invoice_number,
     payment_account,
@@ -263,12 +314,28 @@ export class SqliteStore {
     amount,
   } = {}) {
     // 1. Identical PDF/image content hash (strongest signal)
-    if (file_hash) {
+    const allHashes = Array.from(
+      new Set([file_hash, ...(Array.isArray(file_hashes) ? file_hashes : [])].filter(Boolean))
+    );
+    for (const h of allHashes) {
       const match = this.db
         .prepare("SELECT * FROM invoices WHERE file_hash = ? AND status != 'avfardad' ORDER BY created_at DESC LIMIT 1")
-        .get(file_hash);
+        .get(h);
       if (match) {
         return { match, reason: 'Identisk fakturafil (PDF/bild) är redan inläst.' };
+      }
+      const attMatch = this.db
+        .prepare(
+          `SELECT i.*
+           FROM invoice_attachments a
+           JOIN invoices i ON i.id = a.invoice_id
+           WHERE a.file_hash = ? AND i.status != 'avfardad'
+           ORDER BY i.created_at DESC
+           LIMIT 1`
+        )
+        .get(h);
+      if (attMatch) {
+        return { match: attMatch, reason: 'Identisk fakturafil (PDF/bild) är redan inläst.' };
       }
     }
 
@@ -351,6 +418,20 @@ export class SqliteStore {
   async createInvoice(data, actor, logNote = '') {
     const id = data.id || `inv-${crypto.randomBytes(6).toString('hex')}`;
     const now = new Date().toISOString();
+    const attachmentsInput = Array.isArray(data.attachments) && data.attachments.length > 0
+      ? data.attachments
+      : data.attachment_path
+      ? [
+          {
+            filename: data.attachment_filename || path.basename(data.attachment_path),
+            storage_path: data.attachment_path,
+            mime_type: data.attachment_mime || 'application/octet-stream',
+            file_hash: data.file_hash || null,
+          },
+        ]
+      : [];
+    const primary = attachmentsInput[0] || null;
+
     this.db
       .prepare(`
         INSERT INTO invoices (
@@ -388,10 +469,10 @@ export class SqliteStore {
         data.payment_account || '',
         data.account_code || '',
         data.description || '',
-        data.attachment_filename || null,
-        data.attachment_path || null,
-        data.attachment_mime || null,
-        data.file_hash || null,
+        primary ? primary.filename : null,
+        primary ? primary.storage_path : null,
+        primary ? primary.mime_type : null,
+        primary ? primary.file_hash : data.file_hash || null,
         data.duplicate_of_id || null,
         data.duplicate_reason || null,
         data.status || 'inkommen',
@@ -400,6 +481,24 @@ export class SqliteStore {
         now
       );
 
+    const insertAtt = this.db.prepare(
+      `INSERT INTO invoice_attachments (id, invoice_id, filename, storage_path, mime_type, file_hash, sort_order, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    for (let idx = 0; idx < attachmentsInput.length; idx++) {
+      const att = attachmentsInput[idx];
+      insertAtt.run(
+        `att-${crypto.randomBytes(6).toString('hex')}`,
+        id,
+        att.filename || 'bilaga',
+        att.storage_path,
+        att.mime_type || 'application/octet-stream',
+        att.file_hash || null,
+        idx,
+        now
+      );
+    }
+
     this._addLog(
       id,
       data.source === 'gmail' ? 'imported' : 'uploaded',
@@ -407,6 +506,103 @@ export class SqliteStore {
       logNote || (data.source === 'gmail' ? 'Importerad från Gmail.' : 'Registrerad manuellt i systemet.')
     );
     return this.getInvoiceById(id);
+  }
+
+  _syncPrimaryAttachment(invoiceId) {
+    const first = this.db
+      .prepare('SELECT * FROM invoice_attachments WHERE invoice_id = ? ORDER BY sort_order ASC, created_at ASC LIMIT 1')
+      .get(invoiceId);
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE invoices
+         SET attachment_filename = ?, attachment_path = ?, attachment_mime = ?, file_hash = ?, updated_at = ?
+         WHERE id = ?`
+      )
+      .run(
+        first ? first.filename : null,
+        first ? first.storage_path : null,
+        first ? first.mime_type : null,
+        first ? first.file_hash : null,
+        now,
+        invoiceId
+      );
+  }
+
+  async getAttachmentById(invoiceId, attachmentId) {
+    return (
+      this.db
+        .prepare('SELECT * FROM invoice_attachments WHERE invoice_id = ? AND id = ?')
+        .get(invoiceId, attachmentId) || null
+    );
+  }
+
+  async addAttachments(invoiceId, items, actor) {
+    const existing = await this.getInvoiceById(invoiceId);
+    if (!existing) return null;
+    const now = new Date().toISOString();
+    const startOrder = (existing.attachments || []).length;
+    const insertAtt = this.db.prepare(
+      `INSERT INTO invoice_attachments (id, invoice_id, filename, storage_path, mime_type, file_hash, sort_order, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    for (let i = 0; i < items.length; i++) {
+      const att = items[i];
+      insertAtt.run(
+        `att-${crypto.randomBytes(6).toString('hex')}`,
+        invoiceId,
+        att.filename || 'bilaga',
+        att.storage_path,
+        att.mime_type || 'application/octet-stream',
+        att.file_hash || null,
+        startOrder + i,
+        now
+      );
+    }
+    this._syncPrimaryAttachment(invoiceId);
+    const names = items.map((a) => `"${a.filename}"`).join(', ');
+    this._addLog(invoiceId, 'attachment_added', actor, `Lade till bilaga: ${names}.`);
+    return this.getInvoiceById(invoiceId);
+  }
+
+  async reorderAttachments(invoiceId, orderedIds, actor) {
+    const existing = await this.getInvoiceById(invoiceId);
+    if (!existing) return null;
+    const current = existing.attachments || [];
+    const currentMap = new Map(current.map((a) => [a.id, a]));
+    const finalOrder = [];
+    for (const id of orderedIds) {
+      if (currentMap.has(id) && !finalOrder.includes(id)) {
+        finalOrder.push(id);
+      }
+    }
+    for (const a of current) {
+      if (!finalOrder.includes(a.id)) finalOrder.push(a.id);
+    }
+    const upd = this.db.prepare('UPDATE invoice_attachments SET sort_order = ? WHERE id = ? AND invoice_id = ?');
+    for (let i = 0; i < finalOrder.length; i++) {
+      upd.run(i, finalOrder[i], invoiceId);
+    }
+    this._syncPrimaryAttachment(invoiceId);
+    this._addLog(invoiceId, 'attachments_reordered', actor, 'Ändrade ordning på bilagorna.');
+    return this.getInvoiceById(invoiceId);
+  }
+
+  async deleteAttachment(invoiceId, attachmentId, actor) {
+    const att = await this.getAttachmentById(invoiceId, attachmentId);
+    if (!att) return null;
+    this.db.prepare('DELETE FROM invoice_attachments WHERE id = ? AND invoice_id = ?').run(attachmentId, invoiceId);
+    const remaining = this.db
+      .prepare('SELECT id FROM invoice_attachments WHERE invoice_id = ? ORDER BY sort_order ASC, created_at ASC')
+      .all(invoiceId);
+    const upd = this.db.prepare('UPDATE invoice_attachments SET sort_order = ? WHERE id = ?');
+    for (let i = 0; i < remaining.length; i++) {
+      upd.run(i, remaining[i].id);
+    }
+    this._syncPrimaryAttachment(invoiceId);
+    this._addLog(invoiceId, 'attachment_deleted', actor, `Tog bort bilagan "${att.filename}".`);
+    const invoice = await this.getInvoiceById(invoiceId);
+    return { invoice, deletedAttachment: att };
   }
 
   async updateInvoice(id, patch, actor) {

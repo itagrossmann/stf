@@ -11,20 +11,43 @@ function sanitizeFilename(name) {
   return String(name || 'bilaga').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120);
 }
 
-function pickBestAttachment(attachments = []) {
-  if (!attachments.length) return null;
-  const pdf = attachments.find(
-    (a) =>
-      (a.contentType || '').toLowerCase().includes('pdf') ||
-      (a.filename || '').toLowerCase().endsWith('.pdf')
-  );
-  if (pdf) return pdf;
-  const img = attachments.find(
-    (a) =>
-      (a.contentType || '').toLowerCase().startsWith('image/') ||
-      /\.(png|jpe?g|webp)$/i.test(a.filename || '')
-  );
-  return img || attachments[0];
+function isIgnoredNonDocument(filename = '', mime = '') {
+  const lower = filename.toLowerCase();
+  const m = mime.toLowerCase();
+  if (/\.(p7s|p7m|vcf|ics|asc|sig)$/i.test(lower)) return true;
+  if (m.includes('pkcs7') || m === 'text/calendar' || m === 'text/vcard') return true;
+  return false;
+}
+
+function collectRelevantAttachments(attachments = []) {
+  const kept = attachments.filter((a) => {
+    if (!a || !a.content) return false;
+    const filename = a.filename || '';
+    const mime = (a.contentType || 'application/octet-stream').toLowerCase();
+    if (isIgnoredNonDocument(filename, mime)) return false;
+    // Skip tiny inline signature icons/logos (< 15 KB inline images with cid)
+    const size = a.size || a.content?.length || 0;
+    const isInlineImg =
+      mime.startsWith('image/') &&
+      (a.contentDisposition === 'inline' || Boolean(a.cid)) &&
+      size < 15 * 1024;
+    if (isInlineImg) return false;
+    // Require a filename or PDF/image mime
+    return Boolean(filename || mime.includes('pdf') || mime.startsWith('image/'));
+  });
+
+  // Sort PDFs first, then images, then other files (preserving original order within each group)
+  const priority = (a) => {
+    const mime = (a.contentType || '').toLowerCase();
+    const name = (a.filename || '').toLowerCase();
+    if (mime.includes('pdf') || name.endsWith('.pdf')) return 0;
+    if (mime.startsWith('image/') || /\.(png|jpe?g|webp)$/i.test(name)) return 1;
+    return 2;
+  };
+  return kept
+    .map((a, idx) => ({ a, idx, p: priority(a) }))
+    .sort((x, y) => x.p - y.p || x.idx - y.idx)
+    .map((x) => x.a);
 }
 
 function createImapClient() {
@@ -168,15 +191,16 @@ export async function syncViaImap(store, { includeAllInbox = false, max = 30, fo
         const receivedAt = Number.isNaN(dateObj.getTime()) ? new Date().toISOString() : dateObj.toISOString();
         const plainText = parsed.text || '';
 
-        const bestAtt = pickBestAttachment(parsed.attachments || []);
-        const attName = bestAtt?.filename || '';
-        const attMime = (bestAtt?.contentType || 'application/octet-stream').toLowerCase();
-        const hasInvoiceAttachment = Boolean(
-          bestAtt &&
-            (attMime.includes('pdf') ||
-              attMime.startsWith('image/') ||
-              /\.(pdf|png|jpe?g|webp)$/i.test(attName))
-        );
+        const relevantAttachments = collectRelevantAttachments(parsed.attachments || []);
+        const hasInvoiceAttachment = relevantAttachments.some((a) => {
+          const attName = a.filename || '';
+          const attMime = (a.contentType || '').toLowerCase();
+          return (
+            attMime.includes('pdf') ||
+            attMime.startsWith('image/') ||
+            /\.(pdf|png|jpe?g|webp)$/i.test(attName)
+          );
+        });
         const hasInvoiceKeyword = /faktura|invoice|betalning|avi\b|kvitto|p[åa]minnelse/i.test(
           `${subject}\n${plainText}`
         );
@@ -192,49 +216,64 @@ export async function syncViaImap(store, { includeAllInbox = false, max = 30, fo
           continue;
         }
 
-        let savedRelPath = null;
-        let savedFullPath = null;
-        let savedFilename = null;
-        let savedMime = null;
-        let fileHash = null;
-        let pdfText = '';
+        const savedAttachments = [];
+        const savedFullPaths = [];
+        const pdfTexts = [];
 
-        if (bestAtt && bestAtt.content) {
-          const safeName = `${msgId.replace(/[^a-zA-Z0-9]/g, '').slice(0, 12)}-${sanitizeFilename(attName || 'faktura.pdf')}`;
+        for (let attIdx = 0; attIdx < relevantAttachments.length; attIdx++) {
+          const att = relevantAttachments[attIdx];
+          const attMime = (att.contentType || 'application/octet-stream').toLowerCase();
+          const defaultExt = attMime.includes('pdf')
+            ? '.pdf'
+            : attMime.includes('png')
+            ? '.png'
+            : attMime.includes('jpeg') || attMime.includes('jpg')
+            ? '.jpg'
+            : '';
+          const attName = att.filename || `bilaga-${attIdx + 1}${defaultExt}`;
+          const safeName = `${msgId.replace(/[^a-zA-Z0-9]/g, '').slice(0, 12)}-${attIdx + 1}-${sanitizeFilename(attName)}`;
           const fullPath = path.join(config.uploadDir, safeName);
-          await fs.writeFile(fullPath, bestAtt.content);
+          await fs.writeFile(fullPath, att.content);
+          savedFullPaths.push(fullPath);
 
-          savedRelPath = safeName;
-          savedFullPath = fullPath;
-          savedFilename = attName || 'faktura.pdf';
-          savedMime = attMime;
-          fileHash = await computeFileHash(fullPath);
-
-          if (savedMime.includes('pdf') || savedFilename.toLowerCase().endsWith('.pdf')) {
-            pdfText = await extractPdfText(fullPath);
+          const hash = await computeFileHash(fullPath);
+          if (attMime.includes('pdf') || attName.toLowerCase().endsWith('.pdf')) {
+            const textChunk = await extractPdfText(fullPath);
+            if (textChunk) pdfTexts.push(textChunk);
           }
+
+          savedAttachments.push({
+            filename: attName,
+            storage_path: safeName,
+            mime_type: attMime,
+            file_hash: hash,
+          });
         }
+
+        const primaryAtt = savedAttachments[0] || null;
+        const pdfText = pdfTexts.join('\n\n');
 
         const meta = extractInvoiceMetadata({
           text: `${pdfText}\n${plainText}`,
           subject,
           from,
-          filename: savedFilename || '',
+          filename: primaryAtt?.filename || '',
         });
 
         const dup = await store.findPotentialDuplicate({
-          file_hash: fileHash,
+          file_hash: primaryAtt?.file_hash || null,
+          file_hashes: savedAttachments.map((a) => a.file_hash).filter(Boolean),
           ocr_number: meta.ocr_number,
           invoice_number: meta.invoice_number,
           payment_account: meta.payment_account,
           supplier_name: meta.supplier_name,
-          attachment_filename: savedFilename,
+          attachment_filename: primaryAtt?.filename || null,
           amount: meta.amount,
         });
 
         if (dup && !forceSet.has(msgId)) {
-          if (savedFullPath) {
-            await fs.unlink(savedFullPath).catch(() => {});
+          for (const fp of savedFullPaths) {
+            await fs.unlink(fp).catch(() => {});
           }
           movesToExcluded.push(uid);
           duplicates.push({
@@ -242,7 +281,7 @@ export async function syncViaImap(store, { includeAllInbox = false, max = 30, fo
             subject,
             sender: from,
             receivedAt,
-            attachmentFilename: savedFilename,
+            attachmentFilename: primaryAtt?.filename || null,
             reason: dup.reason,
             existingId: dup.match.id,
             existingSubject: dup.match.email_subject || dup.match.description || dup.match.supplier_name,
@@ -252,6 +291,13 @@ export async function syncViaImap(store, { includeAllInbox = false, max = 30, fo
           });
           continue;
         }
+
+        const attNote =
+          savedAttachments.length > 1
+            ? `Importerad från ${config.gmailInboxEmail} med ${savedAttachments.length} bilagor: ${savedAttachments.map((a) => `"${a.filename}"`).join(', ')}.`
+            : primaryAtt
+            ? `Importerad från ${config.gmailInboxEmail} med bilaga "${primaryAtt.filename}".`
+            : `Importerad från ${config.gmailInboxEmail} (utan bilaga).`;
 
         const created = await store.createInvoice(
           {
@@ -271,10 +317,11 @@ export async function syncViaImap(store, { includeAllInbox = false, max = 30, fo
             ocr_number: meta.ocr_number,
             payment_account: meta.payment_account,
             description: subject,
-            attachment_filename: savedFilename,
-            attachment_path: savedRelPath,
-            attachment_mime: savedMime,
-            file_hash: fileHash,
+            attachment_filename: primaryAtt?.filename || null,
+            attachment_path: primaryAtt?.storage_path || null,
+            attachment_mime: primaryAtt?.mime_type || null,
+            file_hash: primaryAtt?.file_hash || null,
+            attachments: savedAttachments,
             duplicate_of_id: dup ? dup.match.id : null,
             duplicate_reason: dup ? dup.reason : null,
             status: 'inkommen',
@@ -285,11 +332,7 @@ export async function syncViaImap(store, { includeAllInbox = false, max = 30, fo
             name: `Gmail-synk (${config.gmailInboxEmail})`,
             role: 'system',
           },
-          dup
-            ? `Importerad trots dubblettvarning: ${dup.reason}`
-            : savedFilename
-            ? `Importerad från ${config.gmailInboxEmail} med bilaga "${savedFilename}".`
-            : `Importerad från ${config.gmailInboxEmail} (utan bilaga).`
+          dup ? `Importerad trots dubblettvarning: ${dup.reason}` : attNote
         );
 
         movesToSynced.push(uid);

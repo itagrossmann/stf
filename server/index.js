@@ -337,18 +337,22 @@ app.get('/api/invoices/:id/attachment', async (req, res) => {
   try {
     const store = await getStore();
     const inv = await store.getInvoiceById(req.params.id);
-    if (!inv || !inv.attachment_path) {
+    const primary = inv?.attachments?.[0];
+    const storagePath = primary?.storage_path || inv?.attachment_path;
+    const filename = primary?.filename || inv?.attachment_filename;
+    const mime = primary?.mime_type || inv?.attachment_mime;
+    if (!inv || !storagePath) {
       return res.status(404).json({ error: 'Ingen bilaga finns för denna faktura.' });
     }
-    const safeBase = path.basename(inv.attachment_path);
+    const safeBase = path.basename(storagePath);
     const fullPath = path.join(config.uploadDir, safeBase);
     if (!fs.existsSync(fullPath)) {
       return res.status(404).json({ error: 'Bilagans fil hittades inte på disk.' });
     }
-    res.setHeader('Content-Type', inv.attachment_mime || 'application/pdf');
+    res.setHeader('Content-Type', mime || 'application/pdf');
     res.setHeader(
       'Content-Disposition',
-      `${req.query.download === '1' ? 'attachment' : 'inline'}; filename="${inv.attachment_filename || safeBase}"`
+      `${req.query.download === '1' ? 'attachment' : 'inline'}; filename="${filename || safeBase}"`
     );
     res.sendFile(fullPath);
   } catch (err) {
@@ -356,108 +360,234 @@ app.get('/api/invoices/:id/attachment', async (req, res) => {
   }
 });
 
-// Upload / create manual invoice (with optional PDF/image auto-extraction + duplicate check)
-app.post('/api/invoices/upload', upload.single('file'), async (req, res) => {
+// Serve a specific attachment by attachmentId
+app.get('/api/invoices/:id/attachments/:attachmentId', async (req, res) => {
   try {
     const store = await getStore();
-    const actor = req.user;
-
-    let extracted = {};
-    let fileHash = null;
-    if (req.file) {
-      fileHash = await computeFileHash(req.file.path);
-      let pdfText = '';
-      if (req.file.mimetype === 'application/pdf' || req.file.originalname.toLowerCase().endsWith('.pdf')) {
-        pdfText = await extractPdfText(req.file.path);
-      }
-      extracted = extractInvoiceMetadata({
-        text: pdfText,
-        filename: req.file.originalname,
-      });
+    const att = await store.getAttachmentById(req.params.id, req.params.attachmentId);
+    if (!att || !att.storage_path) {
+      return res.status(404).json({ error: 'Bilagan hittades inte.' });
     }
-
-    const b = req.body || {};
-    const force = b.force === 'true' || b.force === true;
-    const parseNum = (v) => {
-      if (v === undefined || v === null || v === '') return null;
-      const n = Number(String(v).replace(/\s+/g, '').replace(',', '.'));
-      return Number.isFinite(n) ? n : null;
-    };
-
-    const supplier_name = b.supplier_name || extracted.supplier_name || 'Okänd leverantör';
-    const invoice_number = b.invoice_number || extracted.invoice_number || '';
-    const amount = parseNum(b.amount) ?? extracted.amount ?? null;
-    const ocr_number = b.ocr_number || extracted.ocr_number || '';
-    const payment_account = b.payment_account || extracted.payment_account || '';
-
-    const dup = await store.findPotentialDuplicate({
-      file_hash: fileHash,
-      ocr_number,
-      invoice_number,
-      payment_account,
-      supplier_name,
-      attachment_filename: req.file?.originalname || null,
-      amount,
-    });
-
-    if (dup && !force) {
-      if (req.file?.path) {
-        await fs.promises.unlink(req.file.path).catch(() => {});
-      }
-      return res.status(409).json({
-        error: `Möjlig dubblett: ${dup.reason}`,
-        duplicate: true,
-        reason: dup.reason,
-        existing: {
-          id: dup.match.id,
-          supplier_name: dup.match.supplier_name,
-          email_subject: dup.match.email_subject || dup.match.description || dup.match.supplier_name,
-          status: dup.match.status,
-          created_at: dup.match.email_received_at || dup.match.created_at,
-          invoice_number: dup.match.invoice_number,
-          ocr_number: dup.match.ocr_number,
-        },
-      });
+    const safeBase = path.basename(att.storage_path);
+    const fullPath = path.join(config.uploadDir, safeBase);
+    if (!fs.existsSync(fullPath)) {
+      return res.status(404).json({ error: 'Bilagans fil hittades inte på disk.' });
     }
-
-    const created = await store.createInvoice(
-      {
-        source: 'manual',
-        sender_email: b.sender_email || actor.email || '',
-        email_subject: b.description || req.file?.originalname || 'Manuellt uppladdad faktura',
-        supplier_name,
-        invoice_number,
-        invoice_date: b.invoice_date || extracted.invoice_date || new Date().toISOString().slice(0, 10),
-        due_date: b.due_date || extracted.due_date || null,
-        amount,
-        vat_amount: parseNum(b.vat_amount) ?? extracted.vat_amount ?? null,
-        currency: b.currency || 'SEK',
-        ocr_number,
-        payment_account,
-        account_code: b.account_code || '',
-        description: b.description || '',
-        attachment_filename: req.file?.originalname || null,
-        attachment_path: req.file?.filename || null,
-        attachment_mime: req.file?.mimetype || null,
-        file_hash: fileHash,
-        duplicate_of_id: dup ? dup.match.id : null,
-        duplicate_reason: dup ? dup.reason : null,
-        status: 'inkommen',
-        is_demo: 0,
-      },
-      actor,
-      dup
-        ? `Uppladdad manuellt trots dubblettvarning: ${dup.reason}`
-        : req.file
-        ? `Uppladdad manuellt med fil "${req.file.originalname}".`
-        : 'Registrerad manuellt utan bifogad fil.'
+    res.setHeader('Content-Type', att.mime_type || 'application/octet-stream');
+    res.setHeader(
+      'Content-Disposition',
+      `${req.query.download === '1' ? 'attachment' : 'inline'}; filename="${att.filename || safeBase}"`
     );
-
-    res.status(201).json(created);
+    res.sendFile(fullPath);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
+
+// Add one or more extra attachments to an existing invoice
+app.post(
+  '/api/invoices/:id/attachments',
+  upload.fields([
+    { name: 'files', maxCount: 20 },
+    { name: 'file', maxCount: 1 },
+  ]),
+  async (req, res) => {
+    try {
+      const store = await getStore();
+      const actor = req.user;
+      const existing = await store.getInvoiceById(req.params.id);
+      if (!existing) return res.status(404).json({ error: 'Fakturan hittades inte.' });
+
+      const uploadedFiles = [
+        ...(Array.isArray(req.files?.files) ? req.files.files : []),
+        ...(Array.isArray(req.files?.file) ? req.files.file : []),
+      ];
+      if (!uploadedFiles.length) {
+        return res.status(400).json({ error: 'Välj minst en fil att lägga till.' });
+      }
+
+      const items = [];
+      for (const f of uploadedFiles) {
+        const hash = await computeFileHash(f.path);
+        items.push({
+          filename: f.originalname,
+          storage_path: f.filename,
+          mime_type: f.mimetype || 'application/octet-stream',
+          file_hash: hash,
+        });
+      }
+
+      const updated = await store.addAttachments(req.params.id, items, actor);
+      res.status(201).json(updated);
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  }
+);
+
+// Reorder attachments on an invoice
+app.put('/api/invoices/:id/attachments/reorder', async (req, res) => {
+  try {
+    const store = await getStore();
+    const actor = req.user;
+    const { attachment_ids } = req.body || {};
+    if (!Array.isArray(attachment_ids) || attachment_ids.length === 0) {
+      return res.status(400).json({ error: 'attachment_ids krävs.' });
+    }
+    const updated = await store.reorderAttachments(req.params.id, attachment_ids, actor);
+    if (!updated) return res.status(404).json({ error: 'Fakturan hittades inte.' });
+    res.json(updated);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Delete a single attachment from an invoice
+app.delete('/api/invoices/:id/attachments/:attachmentId', async (req, res) => {
+  try {
+    const store = await getStore();
+    const actor = req.user;
+    const result = await store.deleteAttachment(req.params.id, req.params.attachmentId, actor);
+    if (!result) return res.status(404).json({ error: 'Bilagan hittades inte.' });
+    if (result.deletedAttachment?.storage_path) {
+      const fullPath = path.join(config.uploadDir, path.basename(result.deletedAttachment.storage_path));
+      await fs.promises.unlink(fullPath).catch(() => {});
+    }
+    res.json(result.invoice);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Upload / create manual invoice (supports multiple PDF/image attachments + duplicate check)
+app.post(
+  '/api/invoices/upload',
+  upload.fields([
+    { name: 'files', maxCount: 20 },
+    { name: 'file', maxCount: 1 },
+  ]),
+  async (req, res) => {
+    try {
+      const store = await getStore();
+      const actor = req.user;
+
+      const uploadedFiles = [
+        ...(Array.isArray(req.files?.files) ? req.files.files : []),
+        ...(Array.isArray(req.files?.file) ? req.files.file : []),
+      ];
+
+      const attachments = [];
+      const pdfTexts = [];
+      for (const f of uploadedFiles) {
+        const hash = await computeFileHash(f.path);
+        if (f.mimetype === 'application/pdf' || f.originalname.toLowerCase().endsWith('.pdf')) {
+          const textChunk = await extractPdfText(f.path);
+          if (textChunk) pdfTexts.push(textChunk);
+        }
+        attachments.push({
+          filename: f.originalname,
+          storage_path: f.filename,
+          mime_type: f.mimetype || 'application/octet-stream',
+          file_hash: hash,
+        });
+      }
+
+      const primaryAtt = attachments[0] || null;
+      const extracted = uploadedFiles.length
+        ? extractInvoiceMetadata({
+            text: pdfTexts.join('\n\n'),
+            filename: primaryAtt?.filename || '',
+          })
+        : {};
+
+      const b = req.body || {};
+      const force = b.force === 'true' || b.force === true;
+      const parseNum = (v) => {
+        if (v === undefined || v === null || v === '') return null;
+        const n = Number(String(v).replace(/\s+/g, '').replace(',', '.'));
+        return Number.isFinite(n) ? n : null;
+      };
+
+      const supplier_name = b.supplier_name || extracted.supplier_name || 'Okänd leverantör';
+      const invoice_number = b.invoice_number || extracted.invoice_number || '';
+      const amount = parseNum(b.amount) ?? extracted.amount ?? null;
+      const ocr_number = b.ocr_number || extracted.ocr_number || '';
+      const payment_account = b.payment_account || extracted.payment_account || '';
+
+      const dup = await store.findPotentialDuplicate({
+        file_hash: primaryAtt?.file_hash || null,
+        file_hashes: attachments.map((a) => a.file_hash).filter(Boolean),
+        ocr_number,
+        invoice_number,
+        payment_account,
+        supplier_name,
+        attachment_filename: primaryAtt?.filename || null,
+        amount,
+      });
+
+      if (dup && !force) {
+        for (const f of uploadedFiles) {
+          if (f.path) await fs.promises.unlink(f.path).catch(() => {});
+        }
+        return res.status(409).json({
+          error: `Möjlig dubblett: ${dup.reason}`,
+          duplicate: true,
+          reason: dup.reason,
+          existing: {
+            id: dup.match.id,
+            supplier_name: dup.match.supplier_name,
+            email_subject: dup.match.email_subject || dup.match.description || dup.match.supplier_name,
+            status: dup.match.status,
+            created_at: dup.match.email_received_at || dup.match.created_at,
+            invoice_number: dup.match.invoice_number,
+            ocr_number: dup.match.ocr_number,
+          },
+        });
+      }
+
+      const uploadNote =
+        attachments.length > 1
+          ? `Uppladdad manuellt med ${attachments.length} bilagor: ${attachments.map((a) => `"${a.filename}"`).join(', ')}.`
+          : primaryAtt
+          ? `Uppladdad manuellt med fil "${primaryAtt.filename}".`
+          : 'Registrerad manuellt utan bifogad fil.';
+
+      const created = await store.createInvoice(
+        {
+          source: 'manual',
+          sender_email: b.sender_email || actor.email || '',
+          email_subject: b.description || primaryAtt?.filename || 'Manuellt uppladdad faktura',
+          supplier_name,
+          invoice_number,
+          invoice_date: b.invoice_date || extracted.invoice_date || new Date().toISOString().slice(0, 10),
+          due_date: b.due_date || extracted.due_date || null,
+          amount,
+          vat_amount: parseNum(b.vat_amount) ?? extracted.vat_amount ?? null,
+          currency: b.currency || 'SEK',
+          ocr_number,
+          payment_account,
+          account_code: b.account_code || '',
+          description: b.description || '',
+          attachment_filename: primaryAtt?.filename || null,
+          attachment_path: primaryAtt?.storage_path || null,
+          attachment_mime: primaryAtt?.mime_type || null,
+          file_hash: primaryAtt?.file_hash || null,
+          attachments,
+          duplicate_of_id: dup ? dup.match.id : null,
+          duplicate_reason: dup ? dup.reason : null,
+          status: 'inkommen',
+          is_demo: 0,
+        },
+        actor,
+        dup ? `Uppladdad manuellt trots dubblettvarning: ${dup.reason}` : uploadNote
+      );
+
+      res.status(201).json(created);
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  }
+);
 
 // Parse preview for uploaded PDF before saving (optional helper)
 app.patch('/api/invoices/:id', async (req, res) => {
@@ -568,8 +698,13 @@ app.delete('/api/invoices/:id', async (req, res) => {
       return res.status(400).json({ error: 'Endast administratör kan radera en skickad faktura permanent.' });
     }
     const deleted = await store.deleteInvoice(req.params.id);
-    if (deleted?.attachment_path) {
-      const fullPath = path.join(config.uploadDir, path.basename(deleted.attachment_path));
+    const pathsToDelete = new Set();
+    if (deleted?.attachment_path) pathsToDelete.add(deleted.attachment_path);
+    for (const a of deleted?.attachments || []) {
+      if (a.storage_path) pathsToDelete.add(a.storage_path);
+    }
+    for (const p of pathsToDelete) {
+      const fullPath = path.join(config.uploadDir, path.basename(p));
       await fs.promises.unlink(fullPath).catch(() => {});
     }
     res.json({ ok: true, id: req.params.id });
@@ -603,8 +738,13 @@ app.post('/api/invoices/batch/delete', async (req, res) => {
       const deleted = await store.deleteInvoice(id);
       if (deleted) {
         deletedCount++;
-        if (deleted.attachment_path) {
-          const fullPath = path.join(config.uploadDir, path.basename(deleted.attachment_path));
+        const pathsToDelete = new Set();
+        if (deleted.attachment_path) pathsToDelete.add(deleted.attachment_path);
+        for (const a of deleted.attachments || []) {
+          if (a.storage_path) pathsToDelete.add(a.storage_path);
+        }
+        for (const p of pathsToDelete) {
+          const fullPath = path.join(config.uploadDir, path.basename(p));
           await fs.promises.unlink(fullPath).catch(() => {});
         }
         if (deleted.payment_voucher?.startsWith('betalningsunderlag-')) {

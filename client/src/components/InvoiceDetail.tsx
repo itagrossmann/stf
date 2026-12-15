@@ -1,23 +1,28 @@
 import {
   AlertTriangle,
   Archive,
+  ChevronLeft,
+  ChevronRight,
   Check,
   CheckCircle2,
   Clock,
   Download,
   ExternalLink,
   FileText,
+  GripVertical,
   History,
   Mail,
   MoreVertical,
+  Paperclip,
+  Plus,
   RotateCcw,
   ShieldCheck,
   Trash2,
   Undo2,
 } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ChangeEvent } from 'react';
 import { api, formatDateTime, SUGGESTED_ACCOUNTS } from '../api';
-import type { Invoice, User } from '../types';
+import type { Invoice, InvoiceAttachment, User } from '../types';
 
 interface Props {
   invoice: Invoice;
@@ -50,12 +55,33 @@ export function InvoiceDetail({
   const [detailTab, setDetailTab] = useState<'pdf' | 'log'>('pdf');
   const [showAttestedMenu, setShowAttestedMenu] = useState(false);
   const attestedMenuRef = useRef<HTMLDivElement | null>(null);
+  const addAttInputRef = useRef<HTMLInputElement | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [activeAttachmentId, setActiveAttachmentId] = useState<string | null>(null);
+  const [draggedAttId, setDraggedAttId] = useState<string | null>(null);
+  const [dragOverAttId, setDragOverAttId] = useState<string | null>(null);
 
   // Shared Konto & Kommentar inputs
   const [accountCode, setAccountCode] = useState(invoice.account_code || '');
   const [comment, setComment] = useState(invoice.approval_comment || '');
+
+  const attachments: InvoiceAttachment[] =
+    invoice.attachments && invoice.attachments.length > 0
+      ? invoice.attachments
+      : invoice.attachment_path
+      ? [
+          {
+            id: '__legacy__',
+            invoice_id: invoice.id,
+            filename: invoice.attachment_filename || 'Fakturabilaga',
+            storage_path: invoice.attachment_path,
+            mime_type: invoice.attachment_mime || 'application/octet-stream',
+            sort_order: 0,
+            created_at: invoice.created_at,
+          },
+        ]
+      : [];
 
   useEffect(() => {
     setDetailTab('pdf');
@@ -63,7 +89,15 @@ export function InvoiceDetail({
     setError('');
     setAccountCode(invoice.account_code || '');
     setComment(invoice.status === 'godkand' ? invoice.approval_comment || '' : '');
+    setActiveAttachmentId((prev) => {
+      if (prev && attachments.some((a) => a.id === prev)) return prev;
+      return attachments[0]?.id ?? null;
+    });
   }, [invoice.id, invoice.updated_at, invoice.status, invoice.account_code, invoice.approval_comment]);
+
+  useEffect(() => {
+    setActiveAttachmentId(attachments[0]?.id ?? null);
+  }, [invoice.id]);
 
   useEffect(() => {
     if (!showAttestedMenu) return;
@@ -80,11 +114,91 @@ export function InvoiceDetail({
   const canMarkPaid = currentUser.role === 'redovisningsbyra' || currentUser.role === 'admin';
   const eligibleApprovers = users.filter((u) => u.role === 'styrelse' || u.role === 'admin');
 
-  const attachmentUrl = invoice.attachment_path ? `/api/invoices/${invoice.id}/attachment` : null;
+  const activeAttachment =
+    attachments.find((a) => a.id === activeAttachmentId) || attachments[0] || null;
+  const attachmentUrl = activeAttachment
+    ? activeAttachment.id === '__legacy__'
+      ? `/api/invoices/${invoice.id}/attachment`
+      : `/api/invoices/${invoice.id}/attachments/${activeAttachment.id}`
+    : null;
   const isPdf =
-    invoice.attachment_mime?.includes('pdf') ||
-    invoice.attachment_filename?.toLowerCase().endsWith('.pdf');
-  const isImage = invoice.attachment_mime?.startsWith('image/');
+    activeAttachment?.mime_type?.includes('pdf') ||
+    activeAttachment?.filename?.toLowerCase().endsWith('.pdf');
+  const isImage = activeAttachment?.mime_type?.startsWith('image/');
+
+  async function handleMoveAttachment(index: number, delta: -1 | 1) {
+    const targetIndex = index + delta;
+    if (targetIndex < 0 || targetIndex >= attachments.length) return;
+    const next = [...attachments];
+    const [moved] = next.splice(index, 1);
+    next.splice(targetIndex, 0, moved);
+    await runAction(() =>
+      api.reorderAttachments(
+        invoice.id,
+        next.map((a) => a.id)
+      )
+    );
+  }
+
+  async function handleDropAttachment(targetId: string) {
+    if (!draggedAttId || draggedAttId === targetId) {
+      setDraggedAttId(null);
+      setDragOverAttId(null);
+      return;
+    }
+    const fromIdx = attachments.findIndex((a) => a.id === draggedAttId);
+    const toIdx = attachments.findIndex((a) => a.id === targetId);
+    setDraggedAttId(null);
+    setDragOverAttId(null);
+    if (fromIdx === -1 || toIdx === -1) return;
+    const next = [...attachments];
+    const [moved] = next.splice(fromIdx, 1);
+    next.splice(toIdx, 0, moved);
+    await runAction(() =>
+      api.reorderAttachments(
+        invoice.id,
+        next.map((a) => a.id)
+      )
+    );
+  }
+
+  async function handleDeleteAttachment(att: InvoiceAttachment) {
+    if (att.id === '__legacy__') return;
+    if (
+      !window.confirm(
+        `Vill du ta bort bilagan "${att.filename}" från denna faktura?\n\nFilen tas bort permanent och inkluderas inte i samlings-PDF:en.`
+      )
+    ) {
+      return;
+    }
+    const remaining = attachments.filter((a) => a.id !== att.id);
+    if (activeAttachment?.id === att.id) {
+      setActiveAttachmentId(remaining[0]?.id ?? null);
+    }
+    await runAction(() => api.deleteAttachment(invoice.id, att.id));
+  }
+
+  async function handleAddAttachments(e: ChangeEvent<HTMLInputElement>) {
+    const picked = Array.from(e.target.files || []);
+    e.target.value = '';
+    if (!picked.length) return;
+    const fd = new FormData();
+    for (const file of picked) {
+      fd.append('files', file);
+    }
+    setBusy(true);
+    setError('');
+    try {
+      const updated = await api.addAttachments(invoice.id, fd);
+      onUpdated(updated);
+      const newest = updated.attachments?.[updated.attachments.length - 1];
+      if (newest) setActiveAttachmentId(newest.id);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Kunde inte lägga till bilaga.');
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function runAction(fn: () => Promise<Invoice>) {
     setBusy(true);
@@ -645,22 +759,144 @@ export function InvoiceDetail({
 
       {detailTab === 'pdf' ? (
         <section className="card-section preview-card preview-full">
-          {attachmentUrl ? (
+          {/* Attachment switcher, reorder & delete bar */}
+          <div className="attachments-bar">
+            <div className="attachments-bar-header">
+              <div className="attachments-bar-title">
+                <Paperclip size={14} />
+                <span>
+                  Underlag / Bilagor ({attachments.length} st)
+                </span>
+                {attachments.length > 1 && (
+                  <span className="attachments-bar-hint">
+                    · Dra eller använd pilar för att ändra ordning i samlings-PDF
+                  </span>
+                )}
+              </div>
+              <div>
+                <input
+                  ref={addAttInputRef}
+                  type="file"
+                  accept=".pdf,image/*,.doc,.docx,.xls,.xlsx"
+                  multiple
+                  style={{ display: 'none' }}
+                  onChange={handleAddAttachments}
+                />
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-xs"
+                  disabled={busy}
+                  onClick={() => addAttInputRef.current?.click()}
+                  title="Lägg till fler bilagor till fakturan"
+                >
+                  <Plus size={13} /> Lägg till bilaga
+                </button>
+              </div>
+            </div>
+
+            {attachments.length > 0 && (
+              <div className="attachments-strip">
+                {attachments.map((att, idx) => {
+                  const isActive = activeAttachment?.id === att.id;
+                  const canManage = att.id !== '__legacy__';
+                  return (
+                    <div
+                      key={att.id}
+                      draggable={canManage && attachments.length > 1 && !busy}
+                      onDragStart={() => setDraggedAttId(att.id)}
+                      onDragOver={(e) => {
+                        if (!canManage || attachments.length <= 1) return;
+                        e.preventDefault();
+                        if (dragOverAttId !== att.id) setDragOverAttId(att.id);
+                      }}
+                      onDragLeave={() => {
+                        if (dragOverAttId === att.id) setDragOverAttId(null);
+                      }}
+                      onDrop={(e) => {
+                        e.preventDefault();
+                        void handleDropAttachment(att.id);
+                      }}
+                      onDragEnd={() => {
+                        setDraggedAttId(null);
+                        setDragOverAttId(null);
+                      }}
+                      className={`attachment-chip ${isActive ? 'active' : ''} ${
+                        draggedAttId === att.id ? 'dragging' : ''
+                      } ${dragOverAttId === att.id ? 'drag-over' : ''}`}
+                    >
+                      {canManage && attachments.length > 1 && (
+                        <span className="attachment-drag-handle" title="Dra för att sortera om">
+                          <GripVertical size={13} />
+                        </span>
+                      )}
+                      <span className="attachment-order-num">{idx + 1}</span>
+                      <button
+                        type="button"
+                        className="attachment-chip-select"
+                        onClick={() => setActiveAttachmentId(att.id)}
+                        title={att.filename}
+                      >
+                        {att.filename}
+                      </button>
+
+                      {canManage && (
+                        <div className="attachment-chip-actions">
+                          {attachments.length > 1 && (
+                            <>
+                              <button
+                                type="button"
+                                className="att-icon-btn"
+                                disabled={busy || idx === 0}
+                                onClick={() => void handleMoveAttachment(idx, -1)}
+                                title="Flytta vänster / tidigare i ordningen"
+                              >
+                                <ChevronLeft size={14} />
+                              </button>
+                              <button
+                                type="button"
+                                className="att-icon-btn"
+                                disabled={busy || idx === attachments.length - 1}
+                                onClick={() => void handleMoveAttachment(idx, 1)}
+                                title="Flytta höger / senare i ordningen"
+                              >
+                                <ChevronRight size={14} />
+                              </button>
+                            </>
+                          )}
+                          <button
+                            type="button"
+                            className="att-icon-btn danger"
+                            disabled={busy}
+                            onClick={() => void handleDeleteAttachment(att)}
+                            title={`Ta bort bilagan "${att.filename}"`}
+                          >
+                            <Trash2 size={13} />
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {attachmentUrl && activeAttachment ? (
             isPdf ? (
               <iframe
                 key={attachmentUrl}
                 src={attachmentUrl}
-                title={invoice.attachment_filename || 'Faktura PDF'}
+                title={activeAttachment.filename || 'Faktura PDF'}
                 className="pdf-frame pdf-frame-tall"
               />
             ) : isImage ? (
               <div className="img-preview-wrap">
-                <img src={attachmentUrl} alt={invoice.attachment_filename || 'Fakturabilaga'} />
+                <img src={attachmentUrl} alt={activeAttachment.filename || 'Fakturabilaga'} />
               </div>
             ) : (
               <div className="empty-preview">
                 <FileText size={32} />
-                <p>Bilaga: {invoice.attachment_filename}</p>
+                <p>Bilaga: {activeAttachment.filename}</p>
                 <a href={`${attachmentUrl}?download=1`} className="btn btn-primary btn-sm">
                   <Download size={14} /> Ladda ner fil
                 </a>
@@ -670,7 +906,7 @@ export function InvoiceDetail({
             <div className="empty-preview">
               <FileText size={32} />
               <p>Ingen PDF eller bild bifogad till denna faktura.</p>
-              <span className="muted">Se fliken Information.</span>
+              <span className="muted">Använd "Lägg till bilaga" ovan eller se fliken Information.</span>
             </div>
           )}
         </section>
