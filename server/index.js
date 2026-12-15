@@ -835,6 +835,14 @@ app.post('/api/sync/gmail', async (req, res) => {
     const result = await syncGmailInvoices(store, { includeAllInbox, max, forceMessageIds });
     res.json(result);
   } catch (err) {
+    console.error('[api/sync/gmail] Synkfel:', {
+      message: err?.message,
+      responseText: err?.responseText,
+      responseStatus: err?.responseStatus,
+      serverResponseCode: err?.serverResponseCode,
+      authenticationFailed: err?.authenticationFailed,
+      stack: err?.stack,
+    });
     res.status(500).json({ error: err.message });
   }
 });

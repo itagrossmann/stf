@@ -40,12 +40,42 @@ function createImapClient() {
   });
 }
 
-async function ensureMailbox(client, labelName) {
-  if (!labelName) return;
+function formatImapError(err, step = '') {
+  const details = [err?.responseText, typeof err?.response === 'string' ? err.response : '', err?.serverResponseCode]
+    .map((s) => String(s || '').trim())
+    .filter(Boolean)
+    .join(' | ');
+
+  if (err?.authenticationFailed || /AUTHENTICATIONFAILED|Invalid credentials|Application-specific password/i.test(details)) {
+    return new Error(
+      `Gmail IMAP-inloggning misslyckades för ${config.gmailInboxEmail}. Kontrollera att GMAIL_APP_PASSWORD i Render är ett giltigt 16-teckens Google App-lösenord (inte det vanliga Gmail-lösenordet) och att IMAP är aktiverat i Gmail.${details ? ` (Gmail svarade: ${details})` : ''}`
+    );
+  }
+
+  const base = err?.message || 'Okänt IMAP-fel';
+  const stepLabel = step ? ` [${step}]` : '';
+  return new Error(details ? `IMAP-fel${stepLabel}: ${base} (${details})` : `IMAP-fel${stepLabel}: ${base}`);
+}
+
+async function resolveOrCreateMailbox(client, labelName) {
+  if (!labelName) return null;
+  try {
+    const boxes = await client.list();
+    const existing = boxes.find(
+      (b) =>
+        b.path?.toLowerCase() === labelName.toLowerCase() ||
+        b.name?.toLowerCase() === labelName.toLowerCase()
+    );
+    if (existing?.path) return existing.path;
+  } catch (err) {
+    console.warn(`[imapSync] Kunde inte lista mappar:`, err.message);
+  }
   try {
     await client.mailboxCreate(labelName);
-  } catch {
-    // Already exists – ignore
+    return labelName;
+  } catch (err) {
+    console.warn(`[imapSync] Kunde inte skapa mapp "${labelName}":`, err.responseText || err.message);
+    return labelName;
   }
 }
 
@@ -61,11 +91,13 @@ export async function syncViaImap(store, { includeAllInbox = false, max = 30, fo
   const forceIds = Array.isArray(forceMessageIds) ? forceMessageIds.filter(Boolean) : [];
   const forceSet = new Set(forceIds);
 
-  const targetLabelName = config.gmailProcessedLabel;
-  const excludedLabelName = config.gmailExcludedLabel;
-
   const client = createImapClient();
-  await client.connect();
+  let currentStep = 'connect';
+  try {
+    await client.connect();
+  } catch (err) {
+    throw formatImapError(err, 'inloggning');
+  }
 
   const imported = [];
   const duplicates = [];
@@ -75,22 +107,29 @@ export async function syncViaImap(store, { includeAllInbox = false, max = 30, fo
   let skippedExisting = 0;
   let skippedExcluded = 0;
   let skippedNonInvoice = 0;
+  let targetLabelName = config.gmailProcessedLabel;
+  let excludedLabelName = config.gmailExcludedLabel;
 
   try {
-    await ensureMailbox(client, targetLabelName);
-    await ensureMailbox(client, excludedLabelName);
+    currentStep = 'labels';
+    targetLabelName = (await resolveOrCreateMailbox(client, config.gmailProcessedLabel)) || config.gmailProcessedLabel;
+    excludedLabelName = (await resolveOrCreateMailbox(client, config.gmailExcludedLabel)) || config.gmailExcludedLabel;
 
     const sourceMailbox = forceIds.length > 0 ? excludedLabelName : 'INBOX';
+    currentStep = `open:${sourceMailbox}`;
     const lock = await client.getMailboxLock(sourceMailbox);
 
     try {
-      const uids = await client.search({ all: true }, { uid: true });
+      currentStep = 'search';
+      const rawUids = await client.search({ all: true }, { uid: true });
+      const uids = Array.isArray(rawUids) ? rawUids : [];
       const recentUids = forceIds.length > 0 ? uids : uids.slice(-max).reverse();
 
       const movesToSynced = [];
       const movesToExcluded = [];
 
       for (const uid of recentUids) {
+        currentStep = `fetch:${uid}`;
         const msg = await client.fetchOne(
           uid,
           { uid: true, source: true, labels: true, emailId: true, internalDate: true },
@@ -124,7 +163,9 @@ export async function syncViaImap(store, { includeAllInbox = false, max = 30, fo
         const parsed = await simpleParser(msg.source);
         const from = parsed.from?.text || '';
         const subject = parsed.subject || '(Inget ämne)';
-        const receivedAt = (msg.internalDate || parsed.date || new Date()).toISOString();
+        const rawDate = msg.internalDate || parsed.date || Date.now();
+        const dateObj = rawDate instanceof Date ? rawDate : new Date(rawDate);
+        const receivedAt = Number.isNaN(dateObj.getTime()) ? new Date().toISOString() : dateObj.toISOString();
         const plainText = parsed.text || '';
 
         const bestAtt = pickBestAttachment(parsed.attachments || []);
@@ -257,16 +298,20 @@ export async function syncViaImap(store, { includeAllInbox = false, max = 30, fo
 
       // Move processed messages cleanly out of source mailbox to target Gmail labels
       if (movesToSynced.length > 0 && targetLabelName) {
+        currentStep = `move:${targetLabelName}`;
         await client.messageMove(movesToSynced, targetLabelName, { uid: true });
         movedCount += movesToSynced.length;
       }
       if (movesToExcluded.length > 0 && excludedLabelName && sourceMailbox === 'INBOX') {
+        currentStep = `move:${excludedLabelName}`;
         await client.messageMove(movesToExcluded, excludedLabelName, { uid: true });
         movedExcludedCount += movesToExcluded.length;
       }
     } finally {
       lock.release();
     }
+  } catch (err) {
+    throw formatImapError(err, currentStep);
   } finally {
     await client.logout().catch(() => {});
   }
