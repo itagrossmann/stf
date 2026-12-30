@@ -588,10 +588,12 @@ export function App() {
               <div className="empty-list">
                 <Inbox size={28} />
                 <strong>Inga fakturor i denna vy</strong>
-                <p className="muted">
-                  Skicka en leverantörsfaktura till <strong>{stats?.inboxEmail}</strong> och klicka{' '}
-                  <em>Synka mejl</em>, eller ladda upp en PDF manuellt.
-                </p>
+                {activeTab !== 'godkand' && activeTab !== 'betald' && activeTab !== 'komplettering' && (
+                  <p className="muted">
+                    Skicka en leverantörsfaktura till <strong>{stats?.inboxEmail}</strong> och klicka{' '}
+                    <em>Synka mejl</em>, eller ladda upp en PDF manuellt.
+                  </p>
+                )}
               </div>
             ) : activeTab === 'betald' ? (
               <div className="invoice-list">
